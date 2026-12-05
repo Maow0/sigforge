@@ -99,7 +99,7 @@ typedef struct {
 
 static uint8_t build_clusters(
     const SigCapture* cap,
-    int8_t polarity, /* +1 = HIGH, -1 = LOW, 0 = ALL */
+    int8_t polarity,
     PulseCluster out_clusters[MAX_CLUSTERS]) {
     memset(out_clusters, 0, sizeof(PulseCluster) * MAX_CLUSTERS);
     uint8_t n_clusters = 0;
@@ -112,7 +112,6 @@ static uint8_t build_clusters(
         uint32_t d = abs_i32(p);
         if(d < 60u || d > 12000u) continue;
 
-        /* Find closest existing cluster within +/- 28% */
         int8_t best = -1;
         uint32_t best_err = 0xFFFFFFFFu;
         for(uint8_t c = 0; c < n_clusters; c++) {
@@ -138,7 +137,6 @@ static uint8_t build_clusters(
         }
     }
 
-    /* Sort clusters by count descending */
     for(uint8_t i = 0; i < n_clusters; i++) {
         for(uint8_t j = (uint8_t)(i + 1u); j < n_clusters; j++) {
             if(out_clusters[j].count > out_clusters[i].count) {
@@ -164,7 +162,6 @@ static bool pick_two_data_clusters(
     *out_long_cnt = 0;
 
     if(n == 0) return false;
-    /* Keep clusters with at least 3 hits (or 1 if very short capture) */
     uint16_t min_hits = (clusters[0].count >= 6u) ? 3u : 1u;
 
     PulseCluster top[2];
@@ -199,15 +196,12 @@ static bool pick_two_data_clusters(
     return true;
 }
 
-static void isolate_frames(const SigCapture* cap, SigAnalysis* an) {
+static void isolate_frames(const SigCapture* cap, int8_t frame_select, SigAnalysis* an) {
     uint32_t gap_thresh = an->est_te_us * 7u;
     if(gap_thresh < 3500u) gap_thresh = 3500u;
     if(gap_thresh > 20000u) gap_thresh = 20000u;
 
-    uint16_t starts[12];
-    uint16_t ends[12];
     uint16_t nf = 0;
-
     uint16_t cur_start = 0;
     bool in_frame = false;
 
@@ -222,49 +216,57 @@ static void isolate_frames(const SigCapture* cap, SigAnalysis* an) {
                 in_frame = true;
             }
         } else if(is_gap) {
-            if((uint16_t)(i - cur_start) >= 6u && nf < 12u) {
-                starts[nf] = cur_start;
-                ends[nf] = i;
+            if((uint16_t)(i - cur_start) >= 6u && nf < SIG_MAX_FRAMES) {
+                an->frame_starts[nf] = cur_start;
+                an->frame_ends[nf] = i;
                 nf++;
             }
             in_frame = false;
         }
     }
-    if(in_frame && (uint16_t)(cap->pulse_count - cur_start) >= 6u && nf < 12u) {
-        starts[nf] = cur_start;
-        ends[nf] = cap->pulse_count;
+    if(in_frame && (uint16_t)(cap->pulse_count - cur_start) >= 6u && nf < SIG_MAX_FRAMES) {
+        an->frame_starts[nf] = cur_start;
+        an->frame_ends[nf] = cap->pulse_count;
         nf++;
     }
 
     if(nf == 0u) {
+        an->frame_starts[0] = 0u;
+        an->frame_ends[0] = cap->pulse_count;
         an->frame_start = 0u;
         an->frame_end = cap->pulse_count;
         an->frame_count = (cap->pulse_count > 0u) ? 1u : 0u;
+        an->selected_frame = 0u;
         an->repeat_matches = 0u;
         return;
     }
 
-    /* Pick longest clean frame (usually frame 0 unless truncated) */
     uint16_t best_idx = 0u;
-    uint16_t best_len = (uint16_t)(ends[0] - starts[0]);
+    uint16_t best_len = (uint16_t)(an->frame_ends[0] - an->frame_starts[0]);
     for(uint16_t f = 1u; f < nf; f++) {
-        uint16_t flen = (uint16_t)(ends[f] - starts[f]);
+        uint16_t flen = (uint16_t)(an->frame_ends[f] - an->frame_starts[f]);
         if(flen > best_len + 4u) {
             best_len = flen;
             best_idx = f;
         }
     }
 
-    an->frame_start = starts[best_idx];
-    an->frame_end = ends[best_idx];
+    uint16_t chosen = best_idx;
+    if(frame_select >= 0 && (uint16_t)frame_select < nf) {
+        chosen = (uint16_t)frame_select;
+    }
+
+    an->selected_frame = chosen;
+    an->frame_start = an->frame_starts[chosen];
+    an->frame_end = an->frame_ends[chosen];
     an->frame_count = nf;
 
-    /* Count repeat frames with matching pulse count (+/- 2) */
+    uint16_t chosen_len = (uint16_t)(an->frame_end - an->frame_start);
     uint16_t reps = 0u;
     for(uint16_t f = 0u; f < nf; f++) {
-        if(f == best_idx) continue;
-        uint16_t flen = (uint16_t)(ends[f] - starts[f]);
-        int32_t delta = (int32_t)flen - (int32_t)best_len;
+        if(f == chosen) continue;
+        uint16_t flen = (uint16_t)(an->frame_ends[f] - an->frame_starts[f]);
+        int32_t delta = (int32_t)flen - (int32_t)chosen_len;
         if(delta >= -2 && delta <= 2) {
             reps++;
         }
@@ -277,7 +279,6 @@ static uint16_t skip_sync_preamble(const SigCapture* cap, const SigAnalysis* an)
     uint32_t sync_min = (an->est_te_us > 0u) ? (an->est_te_us * 3u + an->est_te_us / 2u) : 2500u;
     if(sync_min < 1800u) sync_min = 1800u;
 
-    /* Skip a leading large mark+space pair (e.g. NEC 9000/-4500 or Samsung 4500/-4500) */
     if(pos + 2u < an->frame_end) {
         uint32_t d0 = abs_i32(cap->pulses[pos]);
         uint32_t d1 = abs_i32(cap->pulses[pos + 1u]);
@@ -286,7 +287,6 @@ static uint16_t skip_sync_preamble(const SigCapture* cap, const SigAnalysis* an)
         }
     }
 
-    /* Also detect a short alternating sync burst followed by a >2.5*TE sync pair (e.g. Manchester) */
     uint32_t te = an->est_te_us ? an->est_te_us : 400u;
     for(uint16_t i = pos; i + 4u < an->frame_end && i < pos + 16u; i++) {
         uint32_t d0 = abs_i32(cap->pulses[i]);
@@ -317,7 +317,6 @@ static uint16_t decode_pwm(
         int32_t next_p = cap->pulses[i + 1u];
         uint32_t lo = (next_p < 0) ? (uint32_t)(-next_p) : 0u;
 
-        /* Skip trailing stop pulse right before a huge inter-frame gap */
         if(lo > an->est_te_us * 8u && nb >= 8u) {
             break;
         }
@@ -366,7 +365,6 @@ static uint16_t decode_manchester(
     uint32_t te = an->est_te_us ? an->est_te_us : 350u;
     uint32_t split = (te * 3u) / 2u;
 
-    /* Expand pulses into half-bit levels */
     uint8_t halves[SIG_MAX_BITS * 2u + 4u];
     uint16_t nh = 0;
     const uint16_t max_h = (uint16_t)(SIG_MAX_BITS * 2u);
@@ -384,7 +382,6 @@ static uint16_t decode_manchester(
 
     if(nh < 4u) return 0u;
 
-    /* Try phase offset 0 vs 1 and pick fewer violations */
     uint16_t viol[2] = {0, 0};
     for(uint8_t off = 0; off < 2u; off++) {
         for(uint16_t i = off; i + 1u < nh; i += 2u) {
@@ -398,9 +395,9 @@ static uint16_t decode_manchester(
     uint16_t nb = 0;
     for(uint16_t i = best_off; i + 1u < nh && nb < SIG_MAX_BITS; i += 2u) {
         if(halves[i] == 1u && halves[i + 1u] == 0u) {
-            out_bits[nb++] = 0u; /* IEEE 1->0 = 0 */
+            out_bits[nb++] = 0u;
         } else if(halves[i] == 0u && halves[i + 1u] == 1u) {
-            out_bits[nb++] = 1u; /* IEEE 0->1 = 1 */
+            out_bits[nb++] = 1u;
         }
     }
     return nb;
@@ -428,6 +425,56 @@ static uint16_t decode_ook(
     return nb;
 }
 
+static uint8_t calc_crc8(const uint8_t* data, uint8_t len, uint8_t poly, uint8_t init) {
+    uint8_t crc = init;
+    for(uint8_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for(uint8_t b = 0; b < 8u; b++) {
+            if(crc & 0x80u) {
+                crc = (uint8_t)((crc << 1u) ^ poly);
+            } else {
+                crc = (uint8_t)(crc << 1u);
+            }
+        }
+    }
+    return crc;
+}
+
+static void compute_entropy(SigAnalysis* an) {
+    if(an->bit_count < 4u) {
+        an->entropy_score = 0u;
+        strncpy(an->entropy_label, "N/A", sizeof(an->entropy_label) - 1u);
+        return;
+    }
+
+    uint16_t ones = 0u;
+    uint16_t trans = 0u;
+    for(uint16_t i = 0; i < an->bit_count; i++) {
+        if(an->bits[i]) ones++;
+        if(i > 0u && an->bits[i] != an->bits[i - 1u]) trans++;
+    }
+
+    uint32_t ones_pct = ((uint32_t)ones * 100u) / an->bit_count;
+    uint32_t bal_err = (ones_pct > 50u) ? (ones_pct - 50u) : (50u - ones_pct);
+    uint32_t bal_score = (bal_err >= 50u) ? 0u : (100u - bal_err * 2u);
+
+    uint32_t trans_pct = ((uint32_t)trans * 100u) / (an->bit_count - 1u);
+    uint32_t tr_err = (trans_pct > 50u) ? (trans_pct - 50u) : (50u - trans_pct);
+    uint32_t tr_score = (tr_err >= 50u) ? 0u : (100u - tr_err * 2u);
+
+    uint32_t score = (bal_score * 55u + tr_score * 45u) / 100u;
+    if(score > 100u) score = 100u;
+    an->entropy_score = (uint8_t)score;
+
+    if(score >= 76u) {
+        strncpy(an->entropy_label, "HIGH", sizeof(an->entropy_label) - 1u);
+    } else if(score >= 45u) {
+        strncpy(an->entropy_label, "MED", sizeof(an->entropy_label) - 1u);
+    } else {
+        strncpy(an->entropy_label, "LOW", sizeof(an->entropy_label) - 1u);
+    }
+}
+
 static void pack_bits_and_fingerprint(const SigCapture* cap, SigAnalysis* an) {
     an->byte_count = 0;
     memset(an->bytes, 0, sizeof(an->bytes));
@@ -437,8 +484,12 @@ static void pack_bits_and_fingerprint(const SigCapture* cap, SigAnalysis* an) {
         strncpy(an->hex_str, "(no bits)", sizeof(an->hex_str) - 1);
         strncpy(an->fingerprint, "Unclassified / Raw", sizeof(an->fingerprint) - 1);
         an->checksum_note[0] = '\0';
+        an->entropy_score = 0u;
+        strncpy(an->entropy_label, "N/A", sizeof(an->entropy_label) - 1u);
         return;
     }
+
+    compute_entropy(an);
 
     uint16_t nbytes = (uint16_t)((an->bit_count + 7u) / 8u);
     if(nbytes > sizeof(an->bytes)) nbytes = sizeof(an->bytes);
@@ -466,7 +517,7 @@ static void pack_bits_and_fingerprint(const SigCapture* cap, SigAnalysis* an) {
         if(w > 0) hpos += (size_t)w;
     }
 
-    /* Checksum / structure quick checks */
+    /* Multi-checksum hunter */
     an->checksum_note[0] = '\0';
     if(an->byte_count == 4u) {
         bool inv_addr = ((uint8_t)(an->bytes[0] ^ an->bytes[1]) == 0xFFu);
@@ -478,25 +529,49 @@ static void pack_bits_and_fingerprint(const SigCapture* cap, SigAnalysis* an) {
         }
     }
     if(an->checksum_note[0] == '\0' && an->byte_count >= 3u) {
+        uint8_t payload_len = (uint8_t)(an->byte_count - 1u);
+        uint8_t last = an->bytes[payload_len];
         uint8_t x = 0;
         uint8_t sum = 0;
-        for(uint8_t i = 0; i + 1u < an->byte_count; i++) {
+        uint8_t nib_x = 0;
+        for(uint8_t i = 0; i < payload_len; i++) {
             x ^= an->bytes[i];
             sum = (uint8_t)(sum + an->bytes[i]);
+            nib_x ^= (uint8_t)(an->bytes[i] >> 4u);
+            nib_x ^= (uint8_t)(an->bytes[i] & 0x0Fu);
         }
-        uint8_t last = an->bytes[an->byte_count - 1u];
-        if(x == last) {
-            strncpy(an->checksum_note, "XOR-8 Checksum Match!", sizeof(an->checksum_note) - 1);
+        nib_x ^= (uint8_t)(last >> 4u);
+        uint8_t last_nib = (uint8_t)(last & 0x0Fu);
+
+        uint8_t crc07 = calc_crc8(an->bytes, payload_len, 0x07u, 0x00u);
+        uint8_t crc31 = calc_crc8(an->bytes, payload_len, 0x31u, 0x00u);
+
+        if(crc07 == last) {
+            strncpy(an->checksum_note, "CRC8(0x07) MATCH!", sizeof(an->checksum_note) - 1);
+        } else if(crc31 == last) {
+            strncpy(an->checksum_note, "CRC8(0x31) MATCH!", sizeof(an->checksum_note) - 1);
+        } else if(x == last) {
+            strncpy(an->checksum_note, "XOR-8 Checksum OK!", sizeof(an->checksum_note) - 1);
         } else if(sum == last) {
-            strncpy(an->checksum_note, "SUM-8 Checksum Match!", sizeof(an->checksum_note) - 1);
+            strncpy(an->checksum_note, "SUM-8 Checksum OK!", sizeof(an->checksum_note) - 1);
+        } else if(nib_x == last_nib) {
+            strncpy(an->checksum_note, "Nibble-XOR4 MATCH!", sizeof(an->checksum_note) - 1);
         } else {
             snprintf(
                 an->checksum_note,
                 sizeof(an->checksum_note),
-                "XOR:%02X SUM:%02X",
-                x ^ last,
-                (uint8_t)(sum + last));
+                "ENT:%u%%(%s) XOR:%02X",
+                (unsigned)an->entropy_score,
+                an->entropy_label,
+                (unsigned)(x ^ last));
         }
+    } else if(an->checksum_note[0] == '\0') {
+        snprintf(
+            an->checksum_note,
+            sizeof(an->checksum_note),
+            "ENT:%u%% (%s)",
+            (unsigned)an->entropy_score,
+            an->entropy_label);
     }
 
     /* Protocol fingerprint guess */
@@ -526,9 +601,10 @@ static void pack_bits_and_fingerprint(const SigCapture* cap, SigAnalysis* an) {
         snprintf(
             an->fingerprint,
             sizeof(an->fingerprint),
-            "%s %ub (%u frames)",
+            "%s %ub (Frm %u/%u)",
             sig_decoder_name(an->active_decoder),
             (unsigned)an->bit_count,
+            (unsigned)(an->selected_frame + 1u),
             (unsigned)an->frame_count);
     }
 }
@@ -538,6 +614,7 @@ void sig_analyze_capture(
     SigDecoderMode decoder_mode,
     bool invert,
     bool lsb_first,
+    int8_t frame_select,
     SigAnalysis* out) {
     memset(out, 0, sizeof(*out));
     out->requested_decoder = decoder_mode;
@@ -548,7 +625,6 @@ void sig_analyze_capture(
         return;
     }
 
-    /* 1. Build 16-bin histograms */
     uint32_t max_sync = 0;
     for(uint16_t i = 0; i < cap->pulse_count; i++) {
         int32_t p = cap->pulses[i];
@@ -566,7 +642,6 @@ void sig_analyze_capture(
         }
     }
 
-    /* 2. Cluster HIGH, LOW, and ALL durations */
     PulseCluster hc[MAX_CLUSTERS];
     PulseCluster lc[MAX_CLUSTERS];
     PulseCluster ac[MAX_CLUSTERS];
@@ -596,7 +671,6 @@ void sig_analyze_capture(
         out->sync_us = max_sync;
     }
 
-    /* 3. Classify encoding */
     uint16_t hi_ratio = (hi_two && out->high_short_us > 0u) ?
                             (uint16_t)((out->high_long_us * 10u) / out->high_short_us) :
                             10u;
@@ -617,10 +691,8 @@ void sig_analyze_capture(
         out->detected_encoding = SigEncUnknown;
     }
 
-    /* 4. Frame isolation */
-    isolate_frames(cap, out);
+    isolate_frames(cap, frame_select, out);
 
-    /* 5. Choose decoder */
     SigDecoderMode dec = decoder_mode;
     if(dec == SigDecAuto) {
         switch(out->detected_encoding) {
@@ -640,7 +712,6 @@ void sig_analyze_capture(
     }
     out->active_decoder = dec;
 
-    /* 6. Decode bits */
     uint16_t data_start = skip_sync_preamble(cap, out);
     switch(dec) {
     case SigDecPwm:
@@ -663,7 +734,6 @@ void sig_analyze_capture(
         }
     }
 
-    /* 7. Pack hex & fingerprint */
     pack_bits_and_fingerprint(cap, out);
     out->valid = true;
 }

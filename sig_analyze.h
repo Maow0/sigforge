@@ -45,9 +45,12 @@ typedef struct SigAnalysis {
     uint32_t low_long_us;
 
     /* Frame segmentation */
+    uint16_t frame_starts[SIG_MAX_FRAMES];
+    uint16_t frame_ends[SIG_MAX_FRAMES];
     uint16_t frame_start;
     uint16_t frame_end;
     uint16_t frame_count;
+    uint16_t selected_frame;
     uint16_t repeat_matches;
 
     /* Encoding & Decode output */
@@ -61,6 +64,8 @@ typedef struct SigAnalysis {
     uint16_t bit_count;
     uint8_t bytes[SIG_MAX_BITS / 8u];
     uint8_t byte_count;
+    uint8_t entropy_score;
+    char entropy_label[8];
     char hex_str[64];
     char fingerprint[48];
     char checksum_note[32];
@@ -79,11 +84,13 @@ typedef struct SigDiff {
     char changed_summary[48];
 } SigDiff;
 
+/* frame_select: -1 = auto best frame, 0..N-1 = specific frame */
 void sig_analyze_capture(
     const SigCapture* cap,
     SigDecoderMode decoder_mode,
     bool invert,
     bool lsb_first,
+    int8_t frame_select,
     SigAnalysis* out);
 
 void sig_compute_diff(

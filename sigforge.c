@@ -3,6 +3,8 @@
 #include <furi_hal_infrared.h>
 #include <gui/gui.h>
 #include <input/input.h>
+#include <lib/subghz/devices/cc1101_int/cc1101_int_interconnect.h>
+#include <lib/subghz/devices/devices.h>
 #include <notification/notification_messages.h>
 #include <storage/storage.h>
 
@@ -13,10 +15,12 @@
 #include "sig_analyze.h"
 #include "sig_signal.h"
 
-#define TAG               "SigForge"
-#define MAX_BROWSE_ITEMS  64u
-#define HUB_ITEM_COUNT    8u
-#define ZOOM_LEVEL_COUNT  7u
+#define TAG              "SigForge"
+#define MAX_BROWSE_ITEMS 64u
+#define HUB_ITEM_COUNT   11u
+#define ZOOM_LEVEL_COUNT 7u
+#define RF_FREQ_COUNT    6u
+#define RF_PRESET_COUNT  4u
 
 static const uint16_t ZOOM_US_PER_PX[ZOOM_LEVEL_COUNT] = {
     5u,
@@ -28,14 +32,46 @@ static const uint16_t ZOOM_US_PER_PX[ZOOM_LEVEL_COUNT] = {
     400u,
 };
 
+static const uint32_t RF_FREQS_HZ[RF_FREQ_COUNT] = {
+    315000000u,
+    390000000u,
+    433420000u,
+    433920000u,
+    868350000u,
+    915000000u,
+};
+
+static const FuriHalSubGhzPreset RF_PRESETS[RF_PRESET_COUNT] = {
+    FuriHalSubGhzPresetOok650Async,
+    FuriHalSubGhzPresetOok270Async,
+    FuriHalSubGhzPreset2FSKDev238Async,
+    FuriHalSubGhzPreset2FSKDev476Async,
+};
+
+static const char* const RF_PRESET_SHORT[RF_PRESET_COUNT] = {
+    "AM650",
+    "AM270",
+    "FM238",
+    "FM476",
+};
+
+static const char* const RF_PRESET_FULL[RF_PRESET_COUNT] = {
+    "FuriHalSubGhzPresetOok650Async",
+    "FuriHalSubGhzPresetOok270Async",
+    "FuriHalSubGhzPreset2FSKDev238Async",
+    "FuriHalSubGhzPreset2FSKDev476Async",
+};
+
 typedef enum {
     ScreenHub = 0,
     ScreenBrowser,
     ScreenLiveIr,
+    ScreenLiveRf,
     ScreenWave,
     ScreenHist,
     ScreenBits,
     ScreenDiff,
+    ScreenForge,
 } SigScreen;
 
 typedef enum {
@@ -45,10 +81,16 @@ typedef enum {
     HistFilterCount,
 } HistFilter;
 
+typedef enum {
+    BrowseSpecialNone = 0,
+    BrowseSpecialLiveRf,
+    BrowseSpecialLiveIr,
+} BrowseSpecial;
+
 typedef struct {
     char name[40];
     bool is_dir;
-    bool is_live_ir;
+    BrowseSpecial special;
 } BrowseEntry;
 
 typedef struct {
@@ -69,22 +111,31 @@ typedef struct {
     SigAnalysis analysis[2];
     SigDiff diff;
 
-    /* Decoder overrides (shared so A vs B stays apples-to-apples) */
+    /* Decoder & frame overrides */
     SigDecoderMode dec_mode;
     bool dec_invert;
     bool dec_lsb;
+    int8_t frame_select[2]; /* -1 = AUTO, 0..N-1 = specific frame */
 
-    /* Wave view state */
+    /* Wave view + caliper state */
     uint16_t wave_cursor;
+    int16_t wave_mark; /* -1 = no caliper mark */
     uint8_t zoom_idx;
 
     /* Histogram view state */
     HistFilter hist_filter;
-    int8_t hist_cursor; /* -1 = summary, 0..15 = specific bin */
+    int8_t hist_cursor;
 
     /* Bits / Diff scroll state */
     uint16_t bits_scroll;
     uint16_t diff_scroll;
+
+    /* Forge bit-flip workbench state */
+    uint8_t forge_bits[SIG_MAX_BITS];
+    uint16_t forge_bit_count;
+    uint16_t forge_cursor;
+    uint16_t forge_scroll;
+    uint8_t forge_source_slot;
 
     /* File browser state */
     uint8_t browse_target_slot;
@@ -94,14 +145,34 @@ typedef struct {
     uint16_t browse_count;
     uint16_t browse_idx;
 
-    /* Live IR RX state (written from ISR) */
+    /* Live IR RX state */
     bool ir_active;
     uint8_t ir_target_slot;
+    bool ir_auto_ab;
+    uint32_t ir_rearm_until_tick;
     volatile bool ir_seen_mark;
     volatile uint32_t ir_pulses[SIG_MAX_PULSES];
     volatile uint16_t ir_pulse_count;
     volatile uint32_t ir_last_edge_tick;
     uint32_t ir_copy_buf[SIG_MAX_PULSES];
+
+    /* Live Sub-GHz RAW RX state */
+    const SubGhzDevice* radio;
+    bool rf_active;
+    uint8_t rf_target_slot;
+    bool rf_auto_ab;
+    uint8_t rf_freq_idx;
+    uint8_t rf_preset_idx;
+    uint32_t rf_tuned_hz;
+    int16_t rf_squelch_dbm;
+    float rf_live_rssi;
+    bool rf_force_gate;
+    uint32_t rf_rearm_until_tick;
+    volatile bool rf_gate_open;
+    volatile int32_t rf_pulses[SIG_MAX_PULSES];
+    volatile uint16_t rf_pulse_count;
+    volatile uint32_t rf_last_edge_tick;
+    int32_t rf_copy_buf[SIG_MAX_PULSES];
 
     /* Toast status message */
     char toast[44];
@@ -116,11 +187,29 @@ static void app_set_toast(SigForgeApp* app, const char* msg, uint32_t ms) {
     app->toast_until_tick = furi_get_tick() + furi_ms_to_ticks(ms);
 }
 
+static void app_sync_forge_from_active(SigForgeApp* app) {
+    const SigAnalysis* an = &app->analysis[app->active_slot];
+    app->forge_source_slot = app->active_slot;
+    app->forge_bit_count = an->bit_count;
+    if(an->bit_count > 0u) {
+        memcpy(app->forge_bits, an->bits, an->bit_count);
+    }
+    if(app->forge_cursor >= app->forge_bit_count) {
+        app->forge_cursor = 0u;
+    }
+    app->forge_scroll = 0u;
+}
+
 static void app_reanalyze_all(SigForgeApp* app) {
     for(uint8_t s = 0; s < 2u; s++) {
         if(app->slot[s].loaded) {
             sig_analyze_capture(
-                &app->slot[s], app->dec_mode, app->dec_invert, app->dec_lsb, &app->analysis[s]);
+                &app->slot[s],
+                app->dec_mode,
+                app->dec_invert,
+                app->dec_lsb,
+                app->frame_select[s],
+                &app->analysis[s]);
         } else {
             memset(&app->analysis[s], 0, sizeof(app->analysis[s]));
         }
@@ -131,19 +220,26 @@ static void app_reanalyze_all(SigForgeApp* app) {
     if(app->wave_cursor >= app->slot[app->active_slot].pulse_count) {
         app->wave_cursor = 0u;
     }
+    if(app->wave_mark >= (int16_t)app->slot[app->active_slot].pulse_count) {
+        app->wave_mark = -1;
+    }
     app->bits_scroll = 0u;
     app->diff_scroll = 0u;
+    app_sync_forge_from_active(app);
 }
 
 static void app_load_demo_pair(SigForgeApp* app, uint8_t pair_id) {
     app->demo_pair_idx = (uint8_t)(pair_id % 3u);
     app->dec_mode = SigDecAuto;
     app->dec_invert = false;
-    app->dec_lsb = (app->demo_pair_idx == 2u); /* NEC IR uses LSB-first bytes */
+    app->dec_lsb = (app->demo_pair_idx == 2u);
+    app->frame_select[0] = -1;
+    app->frame_select[1] = -1;
     sig_load_demo(&app->slot[0], app->demo_pair_idx, false);
     sig_load_demo(&app->slot[1], app->demo_pair_idx, true);
     app->active_slot = 0u;
     app->wave_cursor = 0u;
+    app->wave_mark = -1;
     app->zoom_idx = (app->demo_pair_idx == 2u) ? 4u : 3u;
     app_reanalyze_all(app);
 }
@@ -174,13 +270,15 @@ static void app_live_ir_stop(SigForgeApp* app) {
     app->ir_active = false;
 }
 
-static bool app_live_ir_start(SigForgeApp* app, uint8_t target_slot) {
+static bool app_live_ir_start(SigForgeApp* app, uint8_t target_slot, bool auto_ab) {
     app_live_ir_stop(app);
     if(furi_hal_infrared_is_busy()) {
         app_set_toast(app, "IR hardware busy!", 2000u);
         return false;
     }
     app->ir_target_slot = target_slot;
+    app->ir_auto_ab = auto_ab;
+    app->ir_rearm_until_tick = 0u;
     app->ir_seen_mark = false;
     app->ir_pulse_count = 0u;
     app->ir_last_edge_tick = 0u;
@@ -188,6 +286,83 @@ static bool app_live_ir_start(SigForgeApp* app, uint8_t target_slot) {
     furi_hal_infrared_async_rx_start();
     app->ir_active = true;
     app->screen = ScreenLiveIr;
+    return true;
+}
+
+/* ---- Live Sub-GHz RAW RX ---- */
+
+static void app_rf_rx_isr(bool level, uint32_t duration, void* ctx) {
+    SigForgeApp* app = ctx;
+    if(!app->rf_gate_open) return;
+    if(duration < 60u || duration > 80000u) return;
+
+    uint16_t idx = app->rf_pulse_count;
+    if(idx == 0u && !level) return; /* Wait for first HIGH mark */
+    if(idx < SIG_MAX_PULSES) {
+        app->rf_pulses[idx] = level ? (int32_t)duration : -(int32_t)duration;
+        app->rf_pulse_count = (uint16_t)(idx + 1u);
+        app->rf_last_edge_tick = furi_get_tick();
+    }
+}
+
+static void app_live_rf_stop(SigForgeApp* app) {
+    app->rf_gate_open = false;
+    app->rf_force_gate = false;
+    if(app->rf_active && app->radio) {
+        subghz_devices_stop_async_rx(app->radio);
+        app->rf_active = false;
+    }
+    if(app->radio) {
+        subghz_devices_idle(app->radio);
+        subghz_devices_sleep(app->radio);
+        subghz_devices_end(app->radio);
+        subghz_devices_deinit();
+        app->radio = NULL;
+    }
+}
+
+static void app_live_rf_retune(SigForgeApp* app) {
+    if(!app->radio) return;
+    app->rf_gate_open = false;
+    if(app->rf_active) {
+        subghz_devices_stop_async_rx(app->radio);
+        app->rf_active = false;
+    }
+    subghz_devices_idle(app->radio);
+    subghz_devices_load_preset(app->radio, RF_PRESETS[app->rf_preset_idx], NULL);
+    uint32_t f = RF_FREQS_HZ[app->rf_freq_idx];
+    if(!subghz_devices_is_frequency_valid(app->radio, f)) {
+        f = 433920000u;
+    }
+    app->rf_tuned_hz = subghz_devices_set_frequency(app->radio, f);
+    app->rf_pulse_count = 0u;
+    app->rf_last_edge_tick = 0u;
+    subghz_devices_start_async_rx(app->radio, app_rf_rx_isr, app);
+    app->rf_active = true;
+}
+
+static bool app_live_rf_start(SigForgeApp* app, uint8_t target_slot, bool auto_ab) {
+    app_live_ir_stop(app);
+    app_live_rf_stop(app);
+
+    subghz_devices_init();
+    app->radio = subghz_devices_get_by_name(SUBGHZ_DEVICE_CC1101_INT_NAME);
+    if(!app->radio) {
+        subghz_devices_deinit();
+        app_set_toast(app, "CC1101 init failed!", 2000u);
+        return false;
+    }
+
+    subghz_devices_begin(app->radio);
+    subghz_devices_reset(app->radio);
+
+    app->rf_target_slot = target_slot;
+    app->rf_auto_ab = auto_ab;
+    app->rf_force_gate = false;
+    app->rf_rearm_until_tick = 0u;
+    app->rf_live_rssi = -100.0f;
+    app_live_rf_retune(app);
+    app->screen = ScreenLiveRf;
     return true;
 }
 
@@ -220,16 +395,26 @@ static void browser_load_roots(SigForgeApp* app) {
     static const char* const roots[] = {
         "/ext/subghz",
         "/ext/infrared",
+        "/ext/apps_data/sigforge/captures",
+        "/ext/apps_data/sigforge/forged",
         "/ext/apps_data/fluxmon/captures",
-        "/ext/apps_data/sigforge",
         "/ext",
     };
 
-    /* First entry: Live IR Capture */
-    strncpy(app->browse_items[0].name, "[LIVE] Capture IR Remote", sizeof(app->browse_items[0].name) - 1u);
+    strncpy(
+        app->browse_items[0].name,
+        "[LIVE] Sub-GHz RAW Capture",
+        sizeof(app->browse_items[0].name) - 1u);
     app->browse_items[0].is_dir = false;
-    app->browse_items[0].is_live_ir = true;
-    app->browse_count = 1u;
+    app->browse_items[0].special = BrowseSpecialLiveRf;
+
+    strncpy(
+        app->browse_items[1].name,
+        "[LIVE] Capture IR Remote",
+        sizeof(app->browse_items[1].name) - 1u);
+    app->browse_items[1].is_dir = false;
+    app->browse_items[1].special = BrowseSpecialLiveIr;
+    app->browse_count = 2u;
 
     for(uint8_t i = 0; i < (sizeof(roots) / sizeof(roots[0])); i++) {
         if(app->browse_count >= MAX_BROWSE_ITEMS) break;
@@ -237,7 +422,7 @@ static void browser_load_roots(SigForgeApp* app) {
         strncpy(e->name, roots[i], sizeof(e->name) - 1u);
         e->name[sizeof(e->name) - 1u] = '\0';
         e->is_dir = true;
-        e->is_live_ir = false;
+        e->special = BrowseSpecialNone;
     }
 }
 
@@ -248,10 +433,9 @@ static void browser_load_dir(SigForgeApp* app, const char* dir_path) {
     app->browse_count = 0u;
     app->browse_idx = 0u;
 
-    /* Always put ".." at top */
     strncpy(app->browse_items[0].name, "..", sizeof(app->browse_items[0].name) - 1u);
     app->browse_items[0].is_dir = true;
-    app->browse_items[0].is_live_ir = false;
+    app->browse_items[0].special = BrowseSpecialNone;
     app->browse_count = 1u;
 
     File* dir = storage_file_alloc(app->storage);
@@ -268,13 +452,12 @@ static void browser_load_dir(SigForgeApp* app, const char* dir_path) {
             strncpy(e->name, fname, sizeof(e->name) - 1u);
             e->name[sizeof(e->name) - 1u] = '\0';
             e->is_dir = is_d;
-            e->is_live_ir = false;
+            e->special = BrowseSpecialNone;
         }
         storage_dir_close(dir);
     }
     storage_file_free(dir);
 
-    /* Simple sort: directories first (after ".."), then alphabetical */
     for(uint16_t i = 1u; i < app->browse_count; i++) {
         for(uint16_t j = (uint16_t)(i + 1u); j < app->browse_count; j++) {
             bool swap = false;
@@ -334,9 +517,8 @@ static void draw_toast_if_active(Canvas* canvas, const SigForgeApp* app) {
 /* ---- Screen Renderers ---- */
 
 static void render_hub(Canvas* canvas, const SigForgeApp* app) {
-    draw_header(canvas, "SIGFORGE v1.0", "RF/IR LAB");
+    draw_header(canvas, "SIGFORGE v1.1", "RF/IR RE LAB");
 
-    /* Slot summary strip */
     char sbuf[42];
     canvas_set_font(canvas, FontSecondary);
     if(app->slot[0].loaded) {
@@ -367,14 +549,17 @@ static void render_hub(Canvas* canvas, const SigForgeApp* app) {
     canvas_draw_line(canvas, 0, 28, 127, 28);
 
     static const char* const items[HUB_ITEM_COUNT] = {
-        "1. Waveform Scope (WAVE)",
-        "2. Histogram & TE (HIST)",
-        "3. Bitstream Lab  (BITS)",
-        "4. Diff A vs B    (DIFF)",
-        "5. Load Slot A (SD / IR)",
-        "6. Load Slot B (SD / IR)",
-        "7. Cycle Demo Pair",
-        "8. Export Report to SD",
+        "1. Live RF A->B Auto-Diff",
+        "2. Waveform Scope (WAVE)",
+        "3. Histogram & TE (HIST)",
+        "4. Bitstream Lab  (BITS)",
+        "5. Diff A vs B    (DIFF)",
+        "6. Forge Bit-Flip (FORGE)",
+        "7. Load Slot A (RF/IR/SD)",
+        "8. Load Slot B (RF/IR/SD)",
+        "9. Save Active RAW (.sub/.ir)",
+        "10. Export Report (.txt)",
+        "11. Cycle Demo Pair",
     };
 
     const uint8_t visible = 3u;
@@ -397,7 +582,6 @@ static void render_hub(Canvas* canvas, const SigForgeApp* app) {
         }
     }
 
-    /* Mini scrollbar */
     canvas_draw_line(canvas, 126, 30, 126, 62);
     int bar_y = 30 + (int)((app->hub_idx * 26u) / (HUB_ITEM_COUNT - 1u));
     canvas_draw_box(canvas, 125, bar_y, 3, 6);
@@ -434,7 +618,7 @@ static void render_browser(Canvas* canvas, const SigForgeApp* app) {
         int y = 12 + (int)(row * 10u);
         const BrowseEntry* e = &app->browse_items[idx];
         char line[44];
-        if(e->is_live_ir) {
+        if(e->special != BrowseSpecialNone) {
             snprintf(line, sizeof(line), "%.39s", e->name);
         } else if(e->is_dir) {
             snprintf(line, sizeof(line), "[D] %.24s", e->name);
@@ -455,31 +639,111 @@ static void render_browser(Canvas* canvas, const SigForgeApp* app) {
 
 static void render_live_ir(Canvas* canvas, const SigForgeApp* app) {
     char hdr[32];
-    snprintf(
-        hdr,
-        sizeof(hdr),
-        "LIVE IR -> SLOT %c",
-        (app->ir_target_slot == 0u) ? 'A' : 'B');
+    if(app->ir_auto_ab) {
+        snprintf(hdr, sizeof(hdr), "IR A->B DIFF [%c]", app->ir_target_slot ? 'B' : 'A');
+    } else {
+        snprintf(hdr, sizeof(hdr), "LIVE IR -> SLOT %c", app->ir_target_slot ? 'B' : 'A');
+    }
     draw_header(canvas, hdr, "38kHz RX");
 
     canvas_set_font(canvas, FontPrimary);
     uint16_t cnt = app->ir_pulse_count;
-    if(cnt == 0u) {
-        canvas_draw_str_aligned(canvas, 64, 28, AlignCenter, AlignCenter, "Aim IR Remote...");
+    if(app->ir_rearm_until_tick > furi_get_tick()) {
+        canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignCenter, "Slot A LOCKED!");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignCenter, "Rearming for Slot B...");
+    } else if(cnt == 0u) {
+        canvas_draw_str_aligned(
+            canvas,
+            64,
+            26,
+            AlignCenter,
+            AlignCenter,
+            app->ir_target_slot ? "Fire Burst B..." : "Aim IR Remote...");
     } else {
         char buf[32];
         snprintf(buf, sizeof(buf), "RX: %u pulses", (unsigned)cnt);
-        canvas_draw_str_aligned(canvas, 64, 28, AlignCenter, AlignCenter, buf);
+        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignCenter, buf);
     }
 
-    /* Animated pulse indicator */
     uint32_t anim = (furi_get_tick() / 120u) % 4u;
     for(uint32_t r = 0; r <= anim; r++) {
         canvas_draw_circle(canvas, 64, 44, 3 + (int)(r * 4u));
     }
 
     canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str_aligned(canvas, 64, 62, AlignCenter, AlignBottom, "[Back] Cancel");
+    canvas_draw_str_aligned(
+        canvas,
+        64,
+        62,
+        AlignCenter,
+        AlignBottom,
+        app->ir_auto_ab ? "[OK]Single  [Back]Cancel" : "[OK]A->B Diff  [Back]Cancel");
+}
+
+static void render_live_rf(Canvas* canvas, const SigForgeApp* app) {
+    char left[32];
+    char right[22];
+    if(app->rf_auto_ab) {
+        snprintf(left, sizeof(left), "RF A->B [%c]", app->rf_target_slot ? 'B' : 'A');
+    } else {
+        snprintf(left, sizeof(left), "RF -> SLOT %c", app->rf_target_slot ? 'B' : 'A');
+    }
+    char fstr[10];
+    format_freq_short(app->rf_tuned_hz, fstr, sizeof(fstr));
+    snprintf(right, sizeof(right), "%s %s", fstr, RF_PRESET_SHORT[app->rf_preset_idx]);
+    draw_header(canvas, left, right);
+
+    /* RSSI meter bar (-105 .. -25 dBm -> 80 dB span) */
+    int rssi_i = (int)app->rf_live_rssi;
+    if(rssi_i < -105) rssi_i = -105;
+    if(rssi_i > -25) rssi_i = -25;
+    int fill_w = ((rssi_i + 105) * 120) / 80;
+    if(fill_w < 0) fill_w = 0;
+    if(fill_w > 120) fill_w = 120;
+
+    int sq_x = 4 + (((app->rf_squelch_dbm + 105) * 120) / 80);
+    if(sq_x < 4) sq_x = 4;
+    if(sq_x > 124) sq_x = 124;
+
+    canvas_draw_frame(canvas, 3, 14, 122, 10);
+    if(fill_w > 0) {
+        canvas_draw_box(canvas, 4, 15, (size_t)fill_w, 8);
+    }
+    /* Squelch threshold marker tick above/below bar */
+    canvas_draw_line(canvas, sq_x, 12, sq_x, 26);
+    canvas_draw_line(canvas, sq_x - 1, 12, sq_x + 1, 12);
+
+    canvas_set_font(canvas, FontSecondary);
+    char l1[44];
+    snprintf(
+        l1,
+        sizeof(l1),
+        "RSSI:%ddBm  SQ:%ddBm",
+        (int)app->rf_live_rssi,
+        (int)app->rf_squelch_dbm);
+    canvas_draw_str(canvas, 3, 34, l1);
+
+    char l2[44];
+    uint16_t cnt = app->rf_pulse_count;
+    if(app->rf_rearm_until_tick > furi_get_tick()) {
+        snprintf(l2, sizeof(l2), "Slot A LOCKED! Arming B...");
+    } else if(app->rf_gate_open) {
+        snprintf(
+            l2,
+            sizeof(l2),
+            "CAPTURING%s: %u edges",
+            app->rf_force_gate ? "(MAN)" : "",
+            (unsigned)cnt);
+    } else if(app->rf_auto_ab && app->rf_target_slot == 1u) {
+        snprintf(l2, sizeof(l2), "Slot A OK! Press 2nd burst");
+    } else {
+        snprintf(l2, sizeof(l2), "ARMED (%s) - Transmit now", app->rf_auto_ab ? "A->B" : "1-SHOT");
+    }
+    canvas_draw_str(canvas, 3, 45, l2);
+
+    canvas_draw_str(canvas, 2, 54, "<>Freq ^vSquelch Hold^:Mod");
+    canvas_draw_str(canvas, 2, 62, "OK:A->B  HoldOK:ForceGate");
 }
 
 static void render_wave(Canvas* canvas, const SigForgeApp* app) {
@@ -508,11 +772,13 @@ static void render_wave(Canvas* canvas, const SigForgeApp* app) {
         return;
     }
 
-    /* Compute start time of cursor pulse */
     uint32_t cursor_t = 0u;
-    for(uint16_t i = 0u; i < app->wave_cursor && i < cap->pulse_count; i++) {
+    uint32_t mark_t = 0u;
+    for(uint16_t i = 0u; i < cap->pulse_count; i++) {
         int32_t v = cap->pulses[i];
-        cursor_t += (v < 0) ? (uint32_t)(-v) : (uint32_t)v;
+        uint32_t mag = (v < 0) ? (uint32_t)(-v) : (uint32_t)v;
+        if(i < app->wave_cursor) cursor_t += mag;
+        if(app->wave_mark >= 0 && i < (uint16_t)app->wave_mark) mark_t += mag;
     }
 
     uint32_t us_per_px = ZOOM_US_PER_PX[app->zoom_idx];
@@ -520,7 +786,6 @@ static void render_wave(Canvas* canvas, const SigForgeApp* app) {
     uint32_t view_start = (cursor_t > window_us / 4u) ? (cursor_t - window_us / 4u) : 0u;
     uint32_t view_end = view_start + window_us;
 
-    /* Draw faint timing rails */
     const int y_hi = 17;
     const int y_lo = 38;
     for(int x = 2; x < 126; x += 8) {
@@ -554,16 +819,19 @@ static void render_wave(Canvas* canvas, const SigForgeApp* app) {
         }
         canvas_draw_line(canvas, x0, y, x1, y);
 
-        /* Highlight selected pulse */
         if(i == app->wave_cursor) {
             canvas_draw_line(canvas, x0, 12, x1, 12);
             canvas_draw_line(canvas, x0, 13, x1, 13);
             canvas_draw_line(canvas, x0, 40, x0, 42);
         }
+        if(app->wave_mark >= 0 && i == (uint16_t)app->wave_mark) {
+            for(int my = 12; my <= 42; my += 3) {
+                canvas_draw_dot(canvas, x0, my);
+            }
+        }
         prev_y = y;
     }
 
-    /* Info footer */
     int32_t cur_p = cap->pulses[app->wave_cursor];
     char line1[44];
     char line2[44];
@@ -576,11 +844,25 @@ static void render_wave(Canvas* canvas, const SigForgeApp* app) {
         (cur_p > 0) ? '+' : '-',
         (unsigned long)((cur_p < 0) ? -cur_p : cur_p),
         (unsigned long)an->est_te_us);
-    snprintf(
-        line2,
-        sizeof(line2),
-        "Z:%luu/px  OK:Tab  HoldOK:A/B",
-        (unsigned long)us_per_px);
+
+    if(app->wave_mark >= 0) {
+        uint32_t dt = (cursor_t >= mark_t) ? (cursor_t - mark_t) : (mark_t - cursor_t);
+        uint32_t te = an->est_te_us ? an->est_te_us : 400u;
+        uint32_t te_x10 = (dt * 10u) / te;
+        snprintf(
+            line2,
+            sizeof(line2),
+            "dT:%luu (%lu.%luTE) Hld<:Clr",
+            (unsigned long)dt,
+            (unsigned long)(te_x10 / 10u),
+            (unsigned long)(te_x10 % 10u));
+    } else {
+        snprintf(
+            line2,
+            sizeof(line2),
+            "Z:%luu/px Hold<:Mark OK:Tab",
+            (unsigned long)us_per_px);
+    }
 
     canvas_set_font(canvas, FontSecondary);
     canvas_draw_str(canvas, 2, 52, line1);
@@ -624,7 +906,6 @@ static void render_hist(Canvas* canvas, const SigForgeApp* app) {
     }
     if(max_v == 0u) max_v = 1u;
 
-    /* Draw 16 bars: y=13..40 (height 27) */
     const int base_y = 40;
     const int max_h = 26;
     canvas_draw_line(canvas, 1, base_y, 126, base_y);
@@ -635,7 +916,6 @@ static void render_hist(Canvas* canvas, const SigForgeApp* app) {
         if(bins[b] > 0u && h == 0) h = 1;
 
         if(app->hist_cursor == (int8_t)b) {
-            /* Cursor marker above bar */
             canvas_draw_frame(canvas, x - 1, 12, 8, 29);
         }
         if(h > 0) {
@@ -692,7 +972,7 @@ static void render_bits(Canvas* canvas, const SigForgeApp* app) {
     const SigAnalysis* an = &app->analysis[app->active_slot];
 
     char left[32];
-    char right[22];
+    char right[26];
     snprintf(
         left,
         sizeof(left),
@@ -703,9 +983,11 @@ static void render_bits(Canvas* canvas, const SigForgeApp* app) {
     snprintf(
         right,
         sizeof(right),
-        "%s%s",
-        an->inverted ? "INV " : "",
-        an->lsb_first ? "LSB" : "MSB");
+        "F%u/%u %s%s",
+        (unsigned)(an->selected_frame + 1u),
+        (unsigned)(an->frame_count ? an->frame_count : 1u),
+        an->inverted ? "I" : "",
+        an->lsb_first ? "L" : "M");
     draw_header(canvas, left, right);
 
     if(!cap->loaded || !an->valid) {
@@ -715,12 +997,10 @@ static void render_bits(Canvas* canvas, const SigForgeApp* app) {
 
     canvas_set_font(canvas, FontSecondary);
 
-    /* Line 1: Hex */
     char hex_line[44];
     snprintf(hex_line, sizeof(hex_line), "HEX: %.23s", an->hex_str);
     canvas_draw_str(canvas, 2, 20, hex_line);
 
-    /* Line 2: Scrollable Binary slice (16 bits visible at once with byte space) */
     char bin_line[36];
     uint16_t start = app->bits_scroll;
     if(start >= an->bit_count) start = 0u;
@@ -733,19 +1013,9 @@ static void render_bits(Canvas* canvas, const SigForgeApp* app) {
     bin_line[pos] = '\0';
     canvas_draw_str(canvas, 2, 30, bin_line);
 
-    /* Line 3: Fingerprint */
     canvas_draw_str(canvas, 2, 41, an->fingerprint);
-
-    /* Line 4: Checksum / Structure */
-    if(an->checksum_note[0]) {
-        canvas_draw_str(canvas, 2, 51, an->checksum_note);
-    } else if(cap->protocol_hint[0]) {
-        char pbuf[40];
-        snprintf(pbuf, sizeof(pbuf), "File: %.24s", cap->protocol_hint);
-        canvas_draw_str(canvas, 2, 51, pbuf);
-    }
-
-    canvas_draw_str(canvas, 2, 62, "^v:Dec <>:Bit Hold^:Inv v:LSB");
+    canvas_draw_str(canvas, 2, 51, an->checksum_note);
+    canvas_draw_str(canvas, 2, 62, "^vDec <>Bit Hld^Inv vLSB >Frm");
 }
 
 static void render_diff(Canvas* canvas, const SigForgeApp* app) {
@@ -766,9 +1036,9 @@ static void render_diff(Canvas* canvas, const SigForgeApp* app) {
     if(!app->diff.valid) {
         canvas_set_font(canvas, FontSecondary);
         canvas_draw_str_aligned(
-            canvas, 64, 30, AlignCenter, AlignCenter, "Load both Slot A & Slot B");
+            canvas, 64, 30, AlignCenter, AlignCenter, "Load/Capture Slot A & B");
         canvas_draw_str_aligned(
-            canvas, 64, 42, AlignCenter, AlignCenter, "from Hub (or Demo Pair)");
+            canvas, 64, 42, AlignCenter, AlignCenter, "Use Hub #1 for RF A->B!");
         return;
     }
 
@@ -776,7 +1046,6 @@ static void render_diff(Canvas* canvas, const SigForgeApp* app) {
     uint16_t start = app->diff_scroll;
     if(start >= app->diff.compared_bits) start = 0u;
 
-    /* 16 aligned bits: row A, row B, row ^ markers */
     char row_a[28];
     char row_b[28];
     char row_d[28];
@@ -802,11 +1071,9 @@ static void render_diff(Canvas* canvas, const SigForgeApp* app) {
     canvas_draw_str(canvas, 2, 27, row_b);
     canvas_draw_str(canvas, 2, 35, row_d);
 
-    /* Verdict box */
     canvas_draw_frame(canvas, 1, 38, 126, 13);
     canvas_draw_str_aligned(canvas, 64, 48, AlignCenter, AlignBottom, app->diff.verdict);
 
-    /* Bottom details */
     char bot[48];
     snprintf(
         bot,
@@ -815,6 +1082,83 @@ static void render_diff(Canvas* canvas, const SigForgeApp* app) {
         (long)app->diff.te_delta_us,
         app->diff.changed_summary);
     canvas_draw_str(canvas, 2, 62, bot);
+}
+
+static void render_forge(Canvas* canvas, const SigForgeApp* app) {
+    const SigAnalysis* an = &app->analysis[app->active_slot];
+    uint16_t mods = 0u;
+    for(uint16_t i = 0; i < app->forge_bit_count && i < an->bit_count; i++) {
+        if(app->forge_bits[i] != an->bits[i]) mods++;
+    }
+
+    char left[26];
+    char right[22];
+    snprintf(left, sizeof(left), "[%c] FORGE", app->active_slot ? 'B' : 'A');
+    snprintf(right, sizeof(right), "MOD:%u b%u", (unsigned)mods, (unsigned)app->forge_cursor);
+    draw_header(canvas, left, right);
+
+    if(app->forge_bit_count == 0u) {
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 64, 34, AlignCenter, AlignCenter, "No decoded bits to forge");
+        return;
+    }
+
+    /* Pack forged bytes into hex */
+    uint8_t fbytes[SIG_MAX_BITS / 8u];
+    memset(fbytes, 0, sizeof(fbytes));
+    uint8_t nbytes = (uint8_t)((app->forge_bit_count + 7u) / 8u);
+    if(nbytes > sizeof(fbytes)) nbytes = sizeof(fbytes);
+    for(uint16_t i = 0; i < app->forge_bit_count; i++) {
+        if(app->forge_bits[i]) {
+            uint8_t bi = (uint8_t)(i / 8u);
+            uint8_t bp = (uint8_t)(i % 8u);
+            if(an->lsb_first) {
+                fbytes[bi] |= (uint8_t)(1u << bp);
+            } else {
+                fbytes[bi] |= (uint8_t)(1u << (7u - bp));
+            }
+        }
+    }
+
+    char fhex[44];
+    size_t hpos = (size_t)snprintf(fhex, sizeof(fhex), "NEW:");
+    for(uint8_t i = 0; i < nbytes && hpos + 4u < sizeof(fhex); i++) {
+        int w = snprintf(fhex + hpos, sizeof(fhex) - hpos, " %02X", fbytes[i]);
+        if(w > 0) hpos += (size_t)w;
+    }
+
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str(canvas, 2, 20, fhex);
+
+    /* Draw 16 editable bits with cursor highlight & * modified markers */
+    uint16_t start = app->forge_scroll;
+    if(start >= app->forge_bit_count) start = 0u;
+
+    char idx_str[8];
+    snprintf(idx_str, sizeof(idx_str), "%02u:", (unsigned)start);
+    canvas_draw_str(canvas, 2, 34, idx_str);
+
+    for(uint16_t i = 0; i < 16u && (start + i) < app->forge_bit_count; i++) {
+        uint16_t bi = (uint16_t)(start + i);
+        int x = 20 + (int)(i * 6u) + ((i >= 8u) ? 4 : 0);
+        char cstr[2] = {app->forge_bits[bi] ? '1' : '0', '\0'};
+
+        if(bi == app->forge_cursor) {
+            canvas_draw_box(canvas, x - 1, 26, 6, 10);
+            canvas_set_color(canvas, ColorWhite);
+            canvas_draw_str(canvas, x, 34, cstr);
+            canvas_set_color(canvas, ColorBlack);
+        } else {
+            canvas_draw_str(canvas, x, 34, cstr);
+        }
+
+        if(bi < an->bit_count && app->forge_bits[bi] != an->bits[bi]) {
+            canvas_draw_str(canvas, x, 43, "*");
+        }
+    }
+
+    canvas_draw_str(canvas, 2, 53, "<>Bit ^vFlip Hold<:Reset");
+    canvas_draw_str(canvas, 2, 62, "HoldOK:Export Forged .sub/.ir");
 }
 
 static void app_draw_callback(Canvas* canvas, void* ctx) {
@@ -832,6 +1176,9 @@ static void app_draw_callback(Canvas* canvas, void* ctx) {
     case ScreenLiveIr:
         render_live_ir(canvas, app);
         break;
+    case ScreenLiveRf:
+        render_live_rf(canvas, app);
+        break;
     case ScreenWave:
         render_wave(canvas, app);
         break;
@@ -843,6 +1190,9 @@ static void app_draw_callback(Canvas* canvas, void* ctx) {
         break;
     case ScreenDiff:
         render_diff(canvas, app);
+        break;
+    case ScreenForge:
+        render_forge(canvas, app);
         break;
     }
     draw_toast_if_active(canvas, app);
@@ -858,19 +1208,28 @@ static void app_input_callback(InputEvent* ev, void* ctx) {
 /* ---- Input Handlers ---- */
 
 static void cycle_analysis_tab(SigForgeApp* app, int8_t dir) {
-    static const SigScreen tabs[4] = {ScreenWave, ScreenHist, ScreenBits, ScreenDiff};
+    static const SigScreen tabs[5] = {
+        ScreenWave,
+        ScreenHist,
+        ScreenBits,
+        ScreenDiff,
+        ScreenForge,
+    };
     int idx = 0;
-    for(int i = 0; i < 4; i++) {
+    for(int i = 0; i < 5; i++) {
         if(app->screen == tabs[i]) {
             idx = i;
             break;
         }
     }
-    idx = (idx + dir + 4) % 4;
+    idx = (idx + dir + 5) % 5;
     app->screen = tabs[idx];
+    if(app->screen == ScreenForge && app->forge_source_slot != app->active_slot) {
+        app_sync_forge_from_active(app);
+    }
 }
 
-static void handle_export(SigForgeApp* app) {
+static void handle_export_report(SigForgeApp* app) {
     char fname[48] = {0};
     if(sig_export_report(
            app->storage,
@@ -882,11 +1241,23 @@ static void handle_export(SigForgeApp* app) {
            fname,
            sizeof(fname))) {
         char msg[44];
-        snprintf(msg, sizeof(msg), "Saved %.28s", fname);
-        app_set_toast(app, msg, 2500u);
+        snprintf(msg, sizeof(msg), "Report %.27s", fname);
+        app_set_toast(app, msg, 2400u);
         notification_message(app->notifications, &sequence_success);
     } else {
         app_set_toast(app, "Export failed (need Slot A)", 2000u);
+    }
+}
+
+static void handle_save_raw(SigForgeApp* app) {
+    char fname[48] = {0};
+    if(sig_save_raw_capture(app->storage, &app->slot[app->active_slot], fname, sizeof(fname))) {
+        char msg[44];
+        snprintf(msg, sizeof(msg), "RAW %.30s", fname);
+        app_set_toast(app, msg, 2400u);
+        notification_message(app->notifications, &sequence_success);
+    } else {
+        app_set_toast(app, "Save RAW failed!", 2000u);
     }
 }
 
@@ -906,28 +1277,41 @@ static void handle_hub_input(SigForgeApp* app, const InputEvent* ev) {
     } else if(ev->key == InputKeyOk && ev->type == InputTypeShort) {
         switch(app->hub_idx) {
         case 0:
-            app->screen = ScreenWave;
+            app_live_rf_start(app, 0u, true);
             break;
         case 1:
-            app->screen = ScreenHist;
+            app->screen = ScreenWave;
             break;
         case 2:
-            app->screen = ScreenBits;
+            app->screen = ScreenHist;
             break;
         case 3:
-            app->screen = ScreenDiff;
+            app->screen = ScreenBits;
             break;
         case 4:
+            app->screen = ScreenDiff;
+            break;
+        case 5:
+            app_sync_forge_from_active(app);
+            app->screen = ScreenForge;
+            break;
+        case 6:
             app->browse_target_slot = 0u;
             browser_load_roots(app);
             app->screen = ScreenBrowser;
             break;
-        case 5:
+        case 7:
             app->browse_target_slot = 1u;
             browser_load_roots(app);
             app->screen = ScreenBrowser;
             break;
-        case 6: {
+        case 8:
+            handle_save_raw(app);
+            break;
+        case 9:
+            handle_export_report(app);
+            break;
+        case 10: {
             app_load_demo_pair(app, (uint8_t)(app->demo_pair_idx + 1u));
             static const char* const dnames[3] = {
                 "Demo: PWM Static vs Ctr",
@@ -937,9 +1321,6 @@ static void handle_hub_input(SigForgeApp* app, const InputEvent* ev) {
             app_set_toast(app, dnames[app->demo_pair_idx], 2000u);
             break;
         }
-        case 7:
-            handle_export(app);
-            break;
         }
     }
 }
@@ -965,8 +1346,12 @@ static void handle_browser_input(SigForgeApp* app, const InputEvent* ev) {
         app->browse_idx = (uint16_t)((app->browse_idx + 1u) % app->browse_count);
     } else if(ev->key == InputKeyOk && ev->type == InputTypeShort) {
         const BrowseEntry* e = &app->browse_items[app->browse_idx];
-        if(e->is_live_ir) {
-            app_live_ir_start(app, app->browse_target_slot);
+        if(e->special == BrowseSpecialLiveRf) {
+            app_live_rf_start(app, app->browse_target_slot, false);
+            return;
+        }
+        if(e->special == BrowseSpecialLiveIr) {
+            app_live_ir_start(app, app->browse_target_slot, false);
             return;
         }
 
@@ -1002,7 +1387,9 @@ static void handle_browser_input(SigForgeApp* app, const InputEvent* ev) {
             uint8_t s = app->browse_target_slot;
             if(sig_load_file(app->storage, fpath, 0u, &app->slot[s])) {
                 app->active_slot = s;
+                app->frame_select[s] = -1;
                 app->wave_cursor = 0u;
+                app->wave_mark = -1;
                 app_reanalyze_all(app);
                 char msg[44];
                 snprintf(msg, sizeof(msg), "Slot %c: %.26s", s ? 'B' : 'A', app->slot[s].label);
@@ -1015,8 +1402,52 @@ static void handle_browser_input(SigForgeApp* app, const InputEvent* ev) {
     }
 }
 
+static void handle_live_rf_input(SigForgeApp* app, const InputEvent* ev) {
+    if(ev->key == InputKeyBack && (ev->type == InputTypeShort || ev->type == InputTypeLong)) {
+        app_live_rf_stop(app);
+        app->screen = ScreenHub;
+        return;
+    }
+    if(ev->type == InputTypeLong && ev->key == InputKeyUp) {
+        app->rf_preset_idx = (uint8_t)((app->rf_preset_idx + 1u) % RF_PRESET_COUNT);
+        app_live_rf_retune(app);
+        app_set_toast(app, RF_PRESET_SHORT[app->rf_preset_idx], 1200u);
+        return;
+    }
+    if(ev->type == InputTypeLong && ev->key == InputKeyOk) {
+        app->rf_force_gate = !app->rf_force_gate;
+        if(app->rf_force_gate) {
+            app->rf_pulse_count = 0u;
+            app->rf_last_edge_tick = furi_get_tick();
+            app->rf_gate_open = true;
+            app_set_toast(app, "Manual Gate OPEN", 1200u);
+        } else {
+            app->rf_gate_open = false;
+            app_set_toast(app, "Manual Gate OFF", 1000u);
+        }
+        return;
+    }
+    if(ev->type != InputTypeShort && ev->type != InputTypeRepeat) return;
+
+    if(ev->key == InputKeyLeft) {
+        app->rf_freq_idx =
+            (app->rf_freq_idx == 0u) ? (RF_FREQ_COUNT - 1u) : (uint8_t)(app->rf_freq_idx - 1u);
+        app_live_rf_retune(app);
+    } else if(ev->key == InputKeyRight) {
+        app->rf_freq_idx = (uint8_t)((app->rf_freq_idx + 1u) % RF_FREQ_COUNT);
+        app_live_rf_retune(app);
+    } else if(ev->key == InputKeyUp && app->rf_squelch_dbm < -40) {
+        app->rf_squelch_dbm += 2;
+    } else if(ev->key == InputKeyDown && app->rf_squelch_dbm > -86) {
+        app->rf_squelch_dbm -= 2;
+    } else if(ev->key == InputKeyOk && ev->type == InputTypeShort) {
+        app->rf_auto_ab = !app->rf_auto_ab;
+        if(app->rf_auto_ab) app->rf_target_slot = 0u;
+        app_set_toast(app, app->rf_auto_ab ? "Mode: A->B Auto-Diff" : "Mode: Single Slot", 1200u);
+    }
+}
+
 static void handle_analysis_input(SigForgeApp* app, const InputEvent* ev) {
-    /* Shared navigation across WAVE / HIST / BITS / DIFF */
     if(ev->key == InputKeyBack && ev->type == InputTypeShort) {
         app->screen = ScreenHub;
         return;
@@ -1031,11 +1462,30 @@ static void handle_analysis_input(SigForgeApp* app, const InputEvent* ev) {
     }
     if(ev->key == InputKeyOk && ev->type == InputTypeLong) {
         if(app->screen == ScreenDiff) {
-            handle_export(app);
+            handle_export_report(app);
+        } else if(app->screen == ScreenForge) {
+            char fname[48] = {0};
+            if(sig_export_forged(
+                   app->storage,
+                   &app->slot[app->active_slot],
+                   &app->analysis[app->active_slot],
+                   app->forge_bits,
+                   app->forge_bit_count,
+                   fname,
+                   sizeof(fname))) {
+                char msg[44];
+                snprintf(msg, sizeof(msg), "Forged %.27s", fname);
+                app_set_toast(app, msg, 2400u);
+                notification_message(app->notifications, &sequence_success);
+            } else {
+                app_set_toast(app, "Forge export failed!", 2000u);
+            }
         } else {
             app->active_slot ^= 1u;
             app->wave_cursor = 0u;
+            app->wave_mark = -1;
             app->bits_scroll = 0u;
+            app_sync_forge_from_active(app);
             char msg[32];
             snprintf(msg, sizeof(msg), "Viewing Slot %c", app->active_slot ? 'B' : 'A');
             app_set_toast(app, msg, 1200u);
@@ -1045,11 +1495,23 @@ static void handle_analysis_input(SigForgeApp* app, const InputEvent* ev) {
 
     if(app->screen == ScreenWave) {
         SigCapture* cap = &app->slot[app->active_slot];
+        if(ev->type == InputTypeLong && ev->key == InputKeyLeft) {
+            if(app->wave_mark == (int16_t)app->wave_cursor) {
+                app->wave_mark = -1;
+                app_set_toast(app, "Caliper cleared", 1000u);
+            } else {
+                app->wave_mark = (int16_t)app->wave_cursor;
+                app_set_toast(app, "Caliper mark set", 1000u);
+            }
+            return;
+        }
         if(ev->type == InputTypeLong && ev->key == InputKeyUp && cap->signal_total > 1u &&
            cap->path[0] == '/') {
             uint16_t next_idx = (uint16_t)((cap->signal_index + 1u) % cap->signal_total);
             if(sig_load_file(app->storage, cap->path, next_idx, cap)) {
                 app->wave_cursor = 0u;
+                app->wave_mark = -1;
+                app->frame_select[app->active_slot] = -1;
                 app_reanalyze_all(app);
                 app_set_toast(app, cap->label, 1400u);
             }
@@ -1100,6 +1562,26 @@ static void handle_analysis_input(SigForgeApp* app, const InputEvent* ev) {
             app_set_toast(app, app->dec_lsb ? "Byte Order: LSB" : "Byte Order: MSB", 1200u);
             return;
         }
+        if(ev->type == InputTypeLong && ev->key == InputKeyRight) {
+            uint16_t fc = app->analysis[app->active_slot].frame_count;
+            if(fc > 1u) {
+                int8_t cur = app->frame_select[app->active_slot];
+                cur++;
+                if(cur >= (int8_t)fc) cur = -1;
+                app->frame_select[app->active_slot] = cur;
+                app_reanalyze_all(app);
+                char msg[28];
+                if(cur < 0) {
+                    snprintf(msg, sizeof(msg), "Frame: AUTO");
+                } else {
+                    snprintf(msg, sizeof(msg), "Frame: #%d/%u", (int)(cur + 1), (unsigned)fc);
+                }
+                app_set_toast(app, msg, 1200u);
+            } else {
+                app_set_toast(app, "Single frame only", 1000u);
+            }
+            return;
+        }
         if(ev->type != InputTypeShort && ev->type != InputTypeRepeat) return;
         const SigAnalysis* an = &app->analysis[app->active_slot];
         if(ev->key == InputKeyUp) {
@@ -1128,6 +1610,30 @@ static void handle_analysis_input(SigForgeApp* app, const InputEvent* ev) {
         } else if(ev->key == InputKeyLeft && app->diff_scroll >= 8u) {
             app->diff_scroll = (uint16_t)(app->diff_scroll - 8u);
         }
+    } else if(app->screen == ScreenForge) {
+        if(ev->type == InputTypeLong && ev->key == InputKeyLeft) {
+            app_sync_forge_from_active(app);
+            app_set_toast(app, "Forge bits reset", 1100u);
+            return;
+        }
+        if(ev->type != InputTypeShort && ev->type != InputTypeRepeat) return;
+        if(app->forge_bit_count == 0u) return;
+
+        if(ev->key == InputKeyLeft && app->forge_cursor > 0u) {
+            app->forge_cursor--;
+            if(app->forge_cursor < app->forge_scroll) {
+                app->forge_scroll = (uint16_t)((app->forge_cursor / 8u) * 8u);
+            }
+        } else if(
+            ev->key == InputKeyRight &&
+            (uint16_t)(app->forge_cursor + 1u) < app->forge_bit_count) {
+            app->forge_cursor++;
+            if(app->forge_cursor >= (uint16_t)(app->forge_scroll + 16u)) {
+                app->forge_scroll = (uint16_t)(app->forge_scroll + 8u);
+            }
+        } else if(ev->key == InputKeyUp || ev->key == InputKeyDown) {
+            app->forge_bits[app->forge_cursor] ^= 1u;
+        }
     }
 }
 
@@ -1153,14 +1659,19 @@ int32_t sigforge_app(void* p) {
 
     app->screen = ScreenHub;
     app->hist_cursor = -1;
+    app->wave_mark = -1;
+    app->rf_freq_idx = 3u; /* 433.92 MHz */
+    app->rf_preset_idx = 0u; /* AM650 */
+    app->rf_squelch_dbm = -68;
+    app->frame_select[0] = -1;
+    app->frame_select[1] = -1;
     app->running = true;
 
-    /* Pre-load Demo Pair 0 so user can inspect immediately */
     app_load_demo_pair(app, 0u);
 
     InputEvent ev;
     while(app->running) {
-        FuriStatus st = furi_message_queue_get(app->input_queue, &ev, 50u);
+        FuriStatus st = furi_message_queue_get(app->input_queue, &ev, 20u);
 
         furi_mutex_acquire(app->mutex, FuriWaitForever);
 
@@ -1174,33 +1685,139 @@ int32_t sigforge_app(void* p) {
                    (ev.type == InputTypeShort || ev.type == InputTypeLong)) {
                     app_live_ir_stop(app);
                     app->screen = ScreenHub;
+                } else if(ev.key == InputKeyOk && ev.type == InputTypeShort) {
+                    app->ir_auto_ab = !app->ir_auto_ab;
+                    if(app->ir_auto_ab) app->ir_target_slot = 0u;
+                    app_set_toast(
+                        app, app->ir_auto_ab ? "IR: A->B Auto-Diff" : "IR: Single Slot", 1200u);
                 }
+            } else if(app->screen == ScreenLiveRf) {
+                handle_live_rf_input(app, &ev);
             } else {
                 handle_analysis_input(app, &ev);
             }
         }
 
-        /* Check if a live IR capture burst has completed (>= 140ms quiet after >= 8 edges) */
+        /* Live IR Burst Completion */
         if(app->screen == ScreenLiveIr && app->ir_active) {
-            uint16_t cnt = app->ir_pulse_count;
-            uint32_t last = app->ir_last_edge_tick;
-            if(cnt >= 8u && (furi_get_tick() - last) >= furi_ms_to_ticks(140u)) {
-                app_live_ir_stop(app);
-                if(cnt > SIG_MAX_PULSES) cnt = SIG_MAX_PULSES;
-                for(uint16_t i = 0u; i < cnt; i++) {
-                    app->ir_copy_buf[i] = app->ir_pulses[i];
+            uint32_t now = furi_get_tick();
+            if(app->ir_rearm_until_tick > 0u) {
+                if(now >= app->ir_rearm_until_tick) {
+                    app->ir_rearm_until_tick = 0u;
+                    app->ir_seen_mark = false;
+                    app->ir_pulse_count = 0u;
+                    app->ir_last_edge_tick = 0u;
                 }
-                uint8_t s = app->ir_target_slot;
-                char lbl[24];
-                snprintf(lbl, sizeof(lbl), "live_ir_%c", s ? 'B' : 'A');
-                sig_load_live_ir(&app->slot[s], app->ir_copy_buf, cnt, lbl);
-                app->active_slot = s;
-                app->wave_cursor = 0u;
-                app->zoom_idx = 4u;
-                app_reanalyze_all(app);
-                app_set_toast(app, "Live IR Captured!", 1800u);
-                notification_message(app->notifications, &sequence_success);
-                app->screen = ScreenWave;
+            } else {
+                uint16_t cnt = app->ir_pulse_count;
+                uint32_t last = app->ir_last_edge_tick;
+                if(cnt >= 8u && (now - last) >= furi_ms_to_ticks(140u)) {
+                    if(cnt > SIG_MAX_PULSES) cnt = SIG_MAX_PULSES;
+                    for(uint16_t i = 0u; i < cnt; i++) {
+                        app->ir_copy_buf[i] = app->ir_pulses[i];
+                    }
+                    uint8_t s = app->ir_target_slot;
+                    char lbl[24];
+                    snprintf(lbl, sizeof(lbl), "live_ir_%c", s ? 'B' : 'A');
+                    sig_load_live_ir(&app->slot[s], app->ir_copy_buf, cnt, lbl);
+                    app->frame_select[s] = -1;
+                    app->active_slot = s;
+                    app->wave_cursor = 0u;
+                    app->wave_mark = -1;
+                    app->zoom_idx = 4u;
+                    app_reanalyze_all(app);
+                    notification_message(app->notifications, &sequence_success);
+
+                    if(app->ir_auto_ab && s == 0u) {
+                        app->ir_target_slot = 1u;
+                        app->ir_pulse_count = 0u;
+                        app->ir_seen_mark = false;
+                        app->ir_rearm_until_tick = now + furi_ms_to_ticks(350u);
+                    } else {
+                        app_live_ir_stop(app);
+                        app_set_toast(
+                            app,
+                            app->ir_auto_ab ? "A+B Captured! Diffing" : "Live IR Captured!",
+                            1800u);
+                        app->screen = app->ir_auto_ab ? ScreenDiff : ScreenWave;
+                    }
+                }
+            }
+        }
+
+        /* Live Sub-GHz RSSI Gate & Burst Completion */
+        if(app->screen == ScreenLiveRf && app->rf_active && app->radio) {
+            uint32_t now = furi_get_tick();
+            app->rf_live_rssi = subghz_devices_get_rssi(app->radio);
+
+            if(app->rf_rearm_until_tick > 0u) {
+                app->rf_gate_open = false;
+                if(now >= app->rf_rearm_until_tick &&
+                   app->rf_live_rssi < (float)(app->rf_squelch_dbm - 4)) {
+                    app->rf_rearm_until_tick = 0u;
+                    app->rf_pulse_count = 0u;
+                    app->rf_last_edge_tick = 0u;
+                }
+            } else {
+                bool above_sq = (app->rf_live_rssi >= (float)app->rf_squelch_dbm);
+                if(app->rf_force_gate && app->rf_pulse_count >= SIG_MAX_PULSES - 2u) {
+                    app->rf_force_gate = false;
+                }
+                if((above_sq || app->rf_force_gate) &&
+                   app->rf_pulse_count < SIG_MAX_PULSES - 2u) {
+                    if(!app->rf_gate_open) {
+                        app->rf_pulse_count = 0u;
+                        app->rf_last_edge_tick = now;
+                        app->rf_gate_open = true;
+                    }
+                } else if(app->rf_gate_open) {
+                    uint16_t cnt = app->rf_pulse_count;
+                    uint32_t last = app->rf_last_edge_tick;
+                    if((now - last) >= furi_ms_to_ticks(150u) || cnt >= SIG_MAX_PULSES - 2u) {
+                        app->rf_gate_open = false;
+                        if(cnt >= 16u) {
+                            if(cnt > SIG_MAX_PULSES) cnt = SIG_MAX_PULSES;
+                            for(uint16_t i = 0u; i < cnt; i++) {
+                                app->rf_copy_buf[i] = app->rf_pulses[i];
+                            }
+                            uint8_t s = app->rf_target_slot;
+                            char lbl[28];
+                            char fstr[10];
+                            format_freq_short(app->rf_tuned_hz, fstr, sizeof(fstr));
+                            snprintf(lbl, sizeof(lbl), "rf_%s_%c", fstr, s ? 'B' : 'A');
+                            sig_load_live_rf(
+                                &app->slot[s],
+                                app->rf_copy_buf,
+                                cnt,
+                                app->rf_tuned_hz,
+                                RF_PRESET_FULL[app->rf_preset_idx],
+                                lbl);
+                            app->frame_select[s] = -1;
+                            app->active_slot = s;
+                            app->wave_cursor = 0u;
+                            app->wave_mark = -1;
+                            app->zoom_idx = 3u;
+                            app_reanalyze_all(app);
+                            notification_message(app->notifications, &sequence_success);
+
+                            if(app->rf_auto_ab && s == 0u) {
+                                app->rf_target_slot = 1u;
+                                app->rf_pulse_count = 0u;
+                                app->rf_rearm_until_tick = now + furi_ms_to_ticks(350u);
+                            } else {
+                                app_live_rf_stop(app);
+                                app_set_toast(
+                                    app,
+                                    app->rf_auto_ab ? "RF A+B Locked -> DIFF!" : "Live RF Locked!",
+                                    2000u);
+                                app->screen = app->rf_auto_ab ? ScreenDiff : ScreenWave;
+                            }
+                        } else {
+                            /* Too short/glitchy -> discard and stay armed */
+                            app->rf_pulse_count = 0u;
+                        }
+                    }
+                }
             }
         }
 
@@ -1209,6 +1826,7 @@ int32_t sigforge_app(void* p) {
     }
 
     app_live_ir_stop(app);
+    app_live_rf_stop(app);
 
     gui_remove_view_port(app->gui, app->view_port);
     view_port_free(app->view_port);
