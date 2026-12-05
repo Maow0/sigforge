@@ -1,0 +1,48 @@
+name: Build SigForge (Momentum FW)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Momentum channel (release or development)"
+        required: false
+        default: "release"
+      version_tag:
+        description: "Optional specific Momentum tag (e.g. mntm-012)"
+        required: false
+        default: ""
+
+jobs:
+  build-momentum:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uFBT
+        run: pip install --upgrade ufbt
+
+      - name: Update uFBT SDK (Momentum Firmware)
+        run: |
+          if [ -n "${{ github.event.inputs.version_tag }}" ]; then
+            ufbt update --index-url=https://up.momentum-fw.dev/firmware/directory.json -b "${{ github.event.inputs.version_tag }}"
+          else
+            ufbt update --index-url=https://up.momentum-fw.dev/firmware/directory.json --channel="${{ github.event.inputs.channel || 'release' }}"
+          fi
+
+      - name: Build SigForge (.fap)
+        run: ufbt
+
+      - name: Upload compiled .fap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigforge-momentum-fap
+          path: dist/*.fap
+          if-no-files-found: error

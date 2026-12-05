@@ -1,0 +1,4 @@
+.ufbt/
+build/
+dist/
+*.fap

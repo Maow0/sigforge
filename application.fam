@@ -1,0 +1,11 @@
+App(
+    appid="sigforge",
+    name="SigForge",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="sigforge_app",
+    stack_size=6 * 1024,
+    fap_category="Tools",
+    fap_icon="icon.png",
+    fap_version="1.0",
+    fap_description="On-device Sub-GHz & IR waveform, histogram, bitstream decoder, and 2-capture diff lab",
+)
